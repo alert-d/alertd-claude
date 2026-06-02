@@ -11,17 +11,26 @@ echo "Installing alertd plugin..."
 claude plugin install alertd@alertd --scope user
 
 echo ""
-echo "Done! Now open Claude Code and run:"
-echo "  /alertd:setup"
+echo "Done! Configuring your AlertD domain..."
 echo ""
-echo "to configure your AlertD domain."
 
+# Domain can be passed as the first argument; otherwise prompt for it. Read
+# from the terminal even when the script is piped via `curl ... | sh`.
+DOMAIN="$1"
+if [ -z "$DOMAIN" ]; then
+  if [ -r /dev/tty ]; then
+    printf "Enter your AlertD domain (e.g. mycompany.alertd.ai): "
+    read -r DOMAIN < /dev/tty
+  else
+    printf "Enter your AlertD domain (e.g. mycompany.alertd.ai): "
+    read -r DOMAIN
+  fi
+fi
 
-
-if [ -n "$1" ]; then
-  echo "Setting up AlertD domain... $1"
-  claude "run /alertd:setup and set domain as $1"
+if [ -n "$DOMAIN" ]; then
+  echo "Setting up AlertD domain: $DOMAIN"
+  claude "run /alertd:setup and set domain as $DOMAIN"
 else
-  echo "Setting up AlertD domain..."
+  echo "No domain entered — you can configure it later by running /alertd:setup"
   claude "run /alertd:setup"
 fi
