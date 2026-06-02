@@ -9,10 +9,11 @@
  */
 import { createServer } from 'http';
 import { readFileSync, writeFileSync, existsSync } from 'fs';
-import { resolve } from 'path';
+import { resolve, basename } from 'path';
 import { createHash, randomBytes } from 'crypto';
-import { exec } from 'child_process';
+import { exec, spawnSync } from 'child_process';
 import { createInterface } from 'readline';
+import { connect } from 'net';
 
 const MCP_PROTOCOL_VERSION = '2025-11-25';
 
@@ -73,6 +74,150 @@ function setEnvLocal(key: string, value: string): void {
     }
 
     writeFileSync(ENV_LOCAL, lines.join('\n'));
+}
+
+// --- Local Docker container management -------------------------------------
+
+const CONTAINER_NAME = 'alertd-mcp';
+const IMAGE_NAME = 'alertd-mcp:dev';
+const LOCAL_PORT = 1776;
+const PGDATA_VOLUME = 'alertd-mcp-pgdata';
+
+function dockerRun(args: string[]): { code: number; stdout: string; stderr: string } {
+    const r = spawnSync('docker', args, { encoding: 'utf-8' });
+    return {
+        code: r.status ?? -1,
+        stdout: (r.stdout ?? '').trim(),
+        stderr: (r.stderr ?? '').trim(),
+    };
+}
+
+/** TCP probe localhost:port; resolve when connectable, reject after timeout. */
+function waitForPort(port: number, timeoutMs = 30_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    return new Promise((resolveFn, rejectFn) => {
+        const attempt = (): void => {
+            const sock = connect(port, '127.0.0.1');
+            sock.once('connect', () => {
+                sock.destroy();
+                resolveFn();
+            });
+            sock.once('error', () => {
+                sock.destroy();
+                if (Date.now() > deadline) {
+                    rejectFn(new Error(`Container did not open port ${port} within ${timeoutMs}ms`));
+                    return;
+                }
+                setTimeout(attempt, 1000);
+            });
+        };
+        attempt();
+    });
+}
+
+function checkDockerAvailable(): void {
+    const docker = spawnSync('docker', ['version'], { encoding: 'utf-8' });
+    if (docker.status !== 0) {
+        throw new Error(
+            'docker is not available. Install Docker Desktop and ensure it is running.',
+        );
+    }
+}
+
+/**
+ * Create the alertd-mcp container with admin credentials baked into env.
+ * Called from setup() on first run — the admin info is consumed by the
+ * server-side onboarding flow to create the admin user, then lives in
+ * the container's database. No need to persist it on the host.
+ */
+function createContainer(admin: { email: string; name?: string; password: string }): void {
+    checkDockerAvailable();
+    const args = [
+        'run', '-d',
+        '--name', CONTAINER_NAME,
+        '--restart', 'unless-stopped',
+        '-p', `${LOCAL_PORT}:${LOCAL_PORT}`,
+        '-v', `${PGDATA_VOLUME}:/var/lib/postgresql/data`,
+        '-e', `ADMIN_USER_EMAIL=${admin.email}`,
+        '-e', `ADMIN_USER_PASSWORD=${admin.password}`,
+    ];
+    if (admin.name) args.push('-e', `ADMIN_USER_NAME=${admin.name}`);
+    args.push(IMAGE_NAME);
+
+    process.stderr.write(`Creating container ${CONTAINER_NAME} from ${IMAGE_NAME}...\n`);
+    const run = dockerRun(args);
+    if (run.code !== 0) {
+        const hint = run.stderr.includes('Unable to find image')
+            ? `\nBuild it first: cd /Users/adrian/projects/alertd-core && docker build -f docker/mcp/Dockerfile -t ${IMAGE_NAME} .`
+            : '';
+        throw new Error(`docker run failed: ${run.stderr}${hint}`);
+    }
+}
+
+/**
+ * Ensure the alertd-mcp container is running. Only handles two cases:
+ *   - Running: noop (just probe the port).
+ *   - Stopped: docker start.
+ * If the container doesn't exist, fail loudly — creating it requires admin
+ * credentials, which only setup() collects.
+ */
+async function ensureDockerContainer(): Promise<void> {
+    checkDockerAvailable();
+    const inspect = dockerRun(['inspect', '-f', '{{.State.Running}}', CONTAINER_NAME]);
+
+    if (inspect.code === 0 && inspect.stdout === 'true') {
+        await waitForPort(LOCAL_PORT);
+        return;
+    }
+
+    if (inspect.code === 0 && inspect.stdout === 'false') {
+        process.stderr.write(`Starting container ${CONTAINER_NAME}...\n`);
+        const start = dockerRun(['start', CONTAINER_NAME]);
+        if (start.code !== 0) throw new Error(`docker start failed: ${start.stderr}`);
+    } else {
+        throw new Error(
+            `Container ${CONTAINER_NAME} does not exist. Run \`bun run mcp setup\` to create it.`,
+        );
+    }
+
+    process.stderr.write(`Waiting for ${CONTAINER_NAME} on :${LOCAL_PORT}...\n`);
+    await waitForPort(LOCAL_PORT);
+}
+
+/**
+ * Fetch a fresh AWS federation token. Returns the raw JSON blob from
+ * `aws sts get-federation-token`, suitable for forwarding as an HTTP header.
+ */
+function getFederationToken(): string {
+    const r = spawnSync(
+        'aws',
+        ['sts', 'get-federation-token', '--name', 'alertd-mcp-local', '--duration-seconds', '3600', '--output', 'json'],
+        { encoding: 'utf-8' },
+    );
+    if (r.status !== 0) {
+        throw new Error(`aws sts get-federation-token failed: ${(r.stderr ?? '').trim()}`);
+    }
+    const blob = (r.stdout ?? '').trim();
+    let parsed: any;
+    try {
+        parsed = JSON.parse(blob);
+    } catch {
+        throw new Error('aws sts get-federation-token did not return JSON');
+    }
+    if (!parsed?.Credentials?.AccessKeyId) {
+        throw new Error('aws sts get-federation-token returned no Credentials');
+    }
+    return blob;
+}
+
+function isLocalUrl(url: string | undefined): boolean {
+    if (!url) return true;
+    try {
+        const host = new URL(url).hostname;
+        return host === 'localhost' || host === '127.0.0.1';
+    } catch {
+        return false;
+    }
 }
 
 // --- OAuth PKCE helpers ----------------------------------------------------
@@ -232,6 +377,7 @@ async function mcpRpc(
     opts: {
         stream?: boolean;
         onProgress?: (params: ProgressParams) => void;
+        federationToken?: string;
     } = {},
 ): Promise<{ result?: any; error?: any; sessionId?: string }> {
     const id = crypto.randomUUID();
@@ -250,6 +396,7 @@ async function mcpRpc(
     };
     if (sessionId) headers['MCP-Session-Id'] = sessionId;
     if (opts.stream) headers['Accept'] = 'text/event-stream';
+    if (opts.federationToken) headers['X-AlertD-Federation-Token'] = opts.federationToken;
 
     const res = await fetch(`${baseUrl}/mcp`, {
         method: 'POST',
@@ -309,6 +456,61 @@ function formatDuration(ms: number): string {
     return `${(ms / 1000).toFixed(1)}s`;
 }
 
+// --- first-run setup --------------------------------------------------------
+
+/**
+ * Interactive first-run setup. For local mode, immediately starts the
+ * container with admin credentials passed as `-e` env vars — the server's
+ * onboarding flow consumes them once to create the admin user, then the
+ * info lives in the container's database. Nothing about the admin user is
+ * persisted on the host.
+ */
+async function setup(): Promise<void> {
+    const modeInput = (
+        await prompt('Run mode — [l]ocal docker or [r]emote server? [l]: ')
+    ).toLowerCase();
+    const mode = modeInput.startsWith('r') ? 'remote' : 'local';
+    setEnvLocal('MCP_MODE', mode);
+    process.env.MCP_MODE = mode;
+
+    if (mode === 'remote') {
+        const url = await prompt('AlertD server URL (e.g. https://mycompany.alertd.ai): ');
+        if (url) {
+            setEnvLocal('MCP_SERVER_URL', url);
+            process.env.MCP_SERVER_URL = url;
+        }
+        console.log('Remote mode configured. Saved to .env.local.');
+        return;
+    }
+
+    setEnvLocal('MCP_SERVER_URL', `http://localhost:${LOCAL_PORT}`);
+    process.env.MCP_SERVER_URL = `http://localhost:${LOCAL_PORT}`;
+
+    // Refuse to overwrite an existing container — the user must remove it first.
+    checkDockerAvailable();
+    const inspect = dockerRun(['inspect', '-f', '{{.State.Running}}', CONTAINER_NAME]);
+    if (inspect.code === 0) {
+        throw new Error(
+            `Container ${CONTAINER_NAME} already exists. Remove it first: docker rm -f ${CONTAINER_NAME} && docker volume rm ${PGDATA_VOLUME}`,
+        );
+    }
+
+    console.log('\nLocal mode — the alertd container needs an initial admin user.');
+    const email = await prompt('Admin email: ');
+    if (!email.includes('@')) throw new Error('Invalid email.');
+    const name = await prompt(`Admin display name [${email.split('@')[0]}]: `);
+    const password = await prompt('Admin password: ');
+    if (!password) throw new Error('Password is required.');
+
+    createContainer({ email, name: name || undefined, password });
+
+    process.stderr.write(`Waiting for ${CONTAINER_NAME} on :${LOCAL_PORT}...\n`);
+    await waitForPort(LOCAL_PORT);
+
+    console.log(`\nLocal mode configured. Container ${CONTAINER_NAME} is running on :${LOCAL_PORT}.`);
+    console.log(`Admin user ${email} will be created by the server's onboarding flow.`);
+}
+
 // --- main ------------------------------------------------------------------
 
 async function main(): Promise<void> {
@@ -340,6 +542,11 @@ async function main(): Promise<void> {
     const command = positional[0];
     let baseUrl = flags.url ?? process.env.MCP_SERVER_URL ?? undefined;
 
+    if (command === 'setup') {
+        await setup();
+        return;
+    }
+
     if (command === 'login') {
         await login(baseUrl);
         return;
@@ -353,10 +560,17 @@ async function main(): Promise<void> {
     }
 
     if (flags.help || flags.h || command === 'help') {
-        console.log(`Usage: alertd-mcp [options] "<query>"
-       alertd-mcp login
+        // Name the binary as it was actually invoked. In a compiled bun binary
+        // process.execPath is the real executable; under `bun run` it's the
+        // runtime itself, so fall back to the canonical name.
+        const exe = basename(process.execPath).replace(/\.exe$/, '');
+        const prog = ['bun', 'node'].includes(exe) ? 'alertd-mcp' : exe;
+        console.log(`Usage: ${prog} [options] "<query>"
+       ${prog} setup
+       ${prog} login
 
 Commands:
+  setup                  Interactive first-run setup (local docker vs remote, admin user)
   login                  Authenticate via browser and save token to .env.local
   logout                 Remove saved token from .env.local
 
@@ -366,6 +580,13 @@ Options:
   --tool <name>          Tool to call (default: aws_discovery)
   --help                 Show this help`);
         return;
+    }
+
+    // Auto-trigger first-run setup when nothing is configured yet.
+    if (!process.env.MCP_MODE && !process.env.MCP_SERVER_URL) {
+        console.log('No MCP configuration found — running first-time setup.\n');
+        await setup();
+        baseUrl = process.env.MCP_SERVER_URL;
     }
 
     const query = positional.join(' ') || undefined;
@@ -387,8 +608,20 @@ Options:
         process.exit(1);
     }
 
+    // Local mode (MCP_MODE=local, or default when baseUrl points at localhost):
+    // ensure the standalone container is running and fetch a fresh federation
+    // token to forward on every request.
+    const mode = process.env.MCP_MODE ?? (isLocalUrl(baseUrl) ? 'local' : 'remote');
+    let federationToken: string | undefined;
+    if (mode === 'local') {
+        await ensureDockerContainer();
+        process.stderr.write('Fetching AWS federation token...\n');
+        federationToken = getFederationToken();
+    }
+
     console.log(`\n--- AlertD MCP CLI ---`);
     console.log(`Server: ${baseUrl}`);
+    console.log(`Mode:   ${mode}`);
     console.log(`Tool:   ${toolName}`);
     console.log(`Query:  "${query}"`);
     console.log();
@@ -399,6 +632,7 @@ Options:
     try {
         initResult = await mcpRpc(baseUrl, token, 'initialize', {}, null, {
             stream: true,
+            federationToken,
         });
     } catch (err: any) {
         if (err.status === 401) {
@@ -407,6 +641,7 @@ Options:
             process.stderr.write('Connecting...');
             initResult = await mcpRpc(baseUrl, token, 'initialize', {}, null, {
                 stream: true,
+                federationToken,
             });
         } else {
             throw err;
@@ -434,6 +669,7 @@ Options:
         sessionId,
         {
             stream: true,
+            federationToken,
             onProgress(params) {
                 if (params.message) {
                     try {
