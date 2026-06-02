@@ -1,11 +1,11 @@
 /**
- * MCP CLI — call the AlertD MCP server from the command line.
+ * AlertD CLI — run a react-loop query against the AlertD server from the
+ * command line. Streams the loop's progress and analysis over SSE.
  *
  * Usage:
  *   bun run mcp login                        # authenticate and save token
  *   bun run mcp "what is in my aws"
  *   bun run mcp --url http://localhost:1776 "list my EC2 instances"
- *   bun run mcp --tool aws_discovery "find all VPCs"
  */
 import { createServer } from 'http';
 import { readFileSync, writeFileSync, existsSync } from 'fs';
@@ -14,8 +14,6 @@ import { createHash, randomBytes } from 'crypto';
 import { exec, spawnSync } from 'child_process';
 import { createInterface } from 'readline';
 import { connect } from 'net';
-
-const MCP_PROTOCOL_VERSION = '2025-11-25';
 
 const ROOT = process.cwd();
 const ENV_LOCAL = resolve(ROOT, '.env.local');
@@ -352,53 +350,92 @@ async function login(serverUrl: string | undefined): Promise<string> {
     return access_token;
 }
 
-// --- MCP RPC ---------------------------------------------------------------
+// --- react-loop run --------------------------------------------------------
 
-interface McpRpcRequest {
-    jsonrpc: '2.0';
-    method: string;
-    params?: any;
-    id: string;
+interface RunCallbacks {
+    /** Generic status entries (anything that isn't an analysis chunk). */
+    onStatus?: (status: Record<string, any>) => void;
+    /** Streamed analysis text — emitted token-by-token as the loop reasons. */
+    onAnalysisChunk?: (text: string) => void;
+    /** Fired once when the server creates the session for this run. */
+    onSessionStarted?: (data: Record<string, any>) => void;
 }
 
-interface ProgressParams {
-    progressToken: string | number;
-    progress: number;
-    total?: number;
-    message?: string;
+interface RunResult {
+    /** Payload of the terminal `done` event, if the run completed. */
+    done?: Record<string, any>;
+    /** Set when the server emitted an `error` event mid-stream. */
+    errorMessage?: string;
 }
 
-async function mcpRpc(
-    baseUrl: string,
-    token: string,
-    method: string,
-    params: any,
-    sessionId: string | null,
-    opts: {
-        stream?: boolean;
-        onProgress?: (params: ProgressParams) => void;
-        federationToken?: string;
-    } = {},
-): Promise<{ result?: any; error?: any; sessionId?: string }> {
-    const id = crypto.randomUUID();
-    const progressToken = opts.stream ? crypto.randomUUID() : undefined;
+/**
+ * Create a new chat session and return its server-minted id.
+ *
+ * The react-loop `/run` endpoint threads a conversation by `chatId`, but it
+ * only accepts a chatId that already exists and is owned by the caller's org
+ * — it does NOT create one, and a client-invented UUID is rejected with 403.
+ * So we mint a real chat here (same as the browser's chat flow) and reuse its
+ * id across runs for conversation continuity. Auth is the `token` cookie.
+ */
+async function createChatSession(baseUrl: string, token: string): Promise<string> {
+    const res = await fetch(`${baseUrl}/api/chat/sessions`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            Cookie: `token=${token}`,
+        },
+        // source_type is constrained to ('system','human'); omit it so the
+        // server defaults to 'human' (a user-initiated chat).
+        body: JSON.stringify({ name: 'AlertD CLI' }),
+    });
 
-    if (progressToken && params) {
-        params._meta = { progressToken };
+    if (!res.ok) {
+        const text = await res.text().catch(() => `HTTP ${res.status}`);
+        const err = new Error(
+            `Failed to create chat session (${res.status}): ${text}`,
+        ) as Error & { status: number };
+        err.status = res.status;
+        throw err;
     }
 
-    const body: McpRpcRequest = { jsonrpc: '2.0', method, params, id };
+    const row = (await res.json()) as { id?: string };
+    if (!row.id) throw new Error('Chat session response had no id');
+    return row.id;
+}
 
+/**
+ * POST a query to /api/react-loop/run and consume the SSE response.
+ *
+ * The stream uses named SSE events (`event: <name>` / `data: <json>`):
+ *   - status      incremental progress; `analysis:chunk` carries answer text
+ *   - session:started (a status sub-type)  session/replay identifiers
+ *   - done        terminal success — payload has expression / rowCount / replayPath
+ *   - error       terminal failure — payload has `.message`
+ *
+ * Auth is a cookie (`token=<MCP_TOKEN>`). In local mode an AWS federation
+ * token is forwarded so the server can reach the user's account.
+ *
+ * `chatId` threads the query into a conversation so prior turns stay in
+ * context. The same id is reused across runs (persisted in .env.local) until
+ * the user starts a fresh session.
+ */
+async function runReactLoop(
+    baseUrl: string,
+    token: string,
+    query: string,
+    opts: { federationToken?: string; chatId?: string } & RunCallbacks = {},
+): Promise<RunResult> {
     const headers: Record<string, string> = {
         'Content-Type': 'application/json',
-        'MCP-Protocol-Version': MCP_PROTOCOL_VERSION,
-        Authorization: `Bearer ${token}`,
+        Accept: 'text/event-stream',
+        Cookie: `token=${token}`,
     };
-    if (sessionId) headers['MCP-Session-Id'] = sessionId;
-    if (opts.stream) headers['Accept'] = 'text/event-stream';
     if (opts.federationToken) headers['X-AlertD-Federation-Token'] = opts.federationToken;
 
-    const res = await fetch(`${baseUrl}/mcp`, {
+    const body: Record<string, unknown> = { query };
+    if (opts.chatId) body.chatId = opts.chatId;
+
+    const res = await fetch(`${baseUrl}/api/react-loop/run`, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
@@ -406,54 +443,79 @@ async function mcpRpc(
 
     if (!res.ok) {
         const text = await res.text().catch(() => `HTTP ${res.status}`);
-        const err = new Error(`MCP request failed (${res.status}): ${text}`) as Error & { status: number };
+        const err = new Error(
+            `react-loop request failed (${res.status}): ${text}`,
+        ) as Error & { status: number };
         err.status = res.status;
         throw err;
     }
 
-    const returnedSessionId = res.headers.get('MCP-Session-Id') ?? undefined;
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let eventType = '';
+    const result: RunResult = {};
 
-    if (
-        opts.stream &&
-        res.headers.get('content-type')?.includes('text/event-stream')
-    ) {
-        const reader = res.body!.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        let finalResult: any = null;
+    while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
 
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split('\n');
-            buffer = lines.pop() ?? '';
-
-            for (const line of lines) {
-                if (!line.startsWith('data: ')) continue;
-                try {
-                    const parsed = JSON.parse(line.slice(6));
-                    if (parsed.method === 'notifications/progress') {
-                        opts.onProgress?.(parsed.params as ProgressParams);
-                    } else {
-                        finalResult = parsed;
-                    }
-                } catch {
-                    // ignore malformed SSE lines
-                }
+        for (const line of lines) {
+            if (line.startsWith('event: ')) {
+                eventType = line.slice(7).trim();
+                continue;
             }
-        }
+            if (!line.startsWith('data: ')) continue;
 
-        return { ...finalResult, sessionId: returnedSessionId };
+            let data: any;
+            try {
+                data = JSON.parse(line.slice(6));
+            } catch {
+                eventType = '';
+                continue;
+            }
+
+            if (eventType === 'status') {
+                if (data.type === 'analysis:chunk') {
+                    opts.onAnalysisChunk?.(data.text ?? '');
+                } else if (data.type === 'session:started') {
+                    opts.onSessionStarted?.(data);
+                } else {
+                    opts.onStatus?.(data);
+                }
+            } else if (eventType === 'done') {
+                result.done = data;
+            } else if (eventType === 'error') {
+                result.errorMessage = data?.message ?? 'Unknown error';
+            }
+            // 'incomplete' only occurs on replay streams — ignore for run.
+            eventType = '';
+        }
     }
 
-    const data = await res.json();
-    return { ...data, sessionId: returnedSessionId };
+    return result;
 }
 
 function formatDuration(ms: number): string {
     if (ms < 1000) return `${Math.round(ms)}ms`;
     return `${(ms / 1000).toFixed(1)}s`;
+}
+
+/**
+ * Wrap text in the ANSI "faint" attribute so progress/chatter renders a shade
+ * darker than the final analysis. Only colourises when the stream is a TTY —
+ * piped or redirected output stays free of escape codes.
+ */
+function dim(text: string, isTty: boolean | undefined): string {
+    return isTty ? `\x1b[2m${text}\x1b[0m` : text;
+}
+
+/** Write dimmed progress to stderr (no-op styling when not a TTY). */
+function progress(text: string): void {
+    process.stderr.write(dim(text, process.stderr.isTTY));
 }
 
 // --- first-run setup --------------------------------------------------------
@@ -522,7 +584,7 @@ async function main(): Promise<void> {
     const flags: Record<string, string> = {};
     const positional: string[] = [];
 
-    const booleanFlags = new Set(['help', 'h']);
+    const booleanFlags = new Set(['help', 'h', 'new', 'clear', 'analysis-only', 'a']);
 
     for (let i = 0; i < args.length; i++) {
         if (args[i].startsWith('--')) {
@@ -534,6 +596,10 @@ async function main(): Promise<void> {
             } else {
                 flags[key] = args[++i];
             }
+        } else if (/^-[a-z]+$/i.test(args[i])) {
+            // Short boolean flags, e.g. -a or bundled -ah. Long-form options
+            // that take a value (--url, --token) have no short aliases.
+            for (const ch of args[i].slice(1)) flags[ch] = 'true';
         } else {
             positional.push(args[i]);
         }
@@ -575,10 +641,14 @@ Commands:
   logout                 Remove saved token from .env.local
 
 Options:
-  --url <url>            MCP server base URL
-  --token <token>        Bearer token (overrides MCP_TOKEN env var)
-  --tool <name>          Tool to call (default: aws_discovery)
-  --help                 Show this help`);
+  --url <url>            AlertD server base URL
+  --token <token>        Auth token (overrides MCP_TOKEN env var)
+  --new, --clear         Start a fresh session instead of continuing the last one
+  --analysis-only, -a    Print only the analysis (suppress progress/banner)
+  --help                 Show this help
+
+Queries continue the previous session by default (the session id is saved
+in .env.local). Pass --new (or --clear) to start a fresh conversation.`);
         return;
     }
 
@@ -590,7 +660,6 @@ Options:
     }
 
     const query = positional.join(' ') || undefined;
-    const toolName = flags.tool ?? 'aws_discovery';
     let token: string | undefined = flags.token ?? process.env.MCP_TOKEN;
 
     // No token — run login flow now (which also prompts for server URL if needed)
@@ -610,116 +679,134 @@ Options:
 
     // Local mode (MCP_MODE=local, or default when baseUrl points at localhost):
     // ensure the standalone container is running and fetch a fresh federation
-    // token to forward on every request.
+    // token to forward so the server can reach the user's AWS account.
     const mode = process.env.MCP_MODE ?? (isLocalUrl(baseUrl) ? 'local' : 'remote');
     let federationToken: string | undefined;
     if (mode === 'local') {
         await ensureDockerContainer();
-        process.stderr.write('Fetching AWS federation token...\n');
+        progress('Fetching AWS federation token...\n');
         federationToken = getFederationToken();
     }
 
-    console.log(`\n--- AlertD MCP CLI ---`);
-    console.log(`Server: ${baseUrl}`);
-    console.log(`Mode:   ${mode}`);
-    console.log(`Tool:   ${toolName}`);
-    console.log(`Query:  "${query}"`);
-    console.log();
+    // --analysis-only (alias -a): emit just the streamed analysis on stdout,
+    // suppressing the banner, progress, session info, and replay footer. Makes
+    // the output clean to pipe or capture.
+    const analysisOnly = !!(flags['analysis-only'] || flags.a);
 
-    // Initialize session — if 401, token is stale: re-login once and retry
-    process.stderr.write('Connecting...');
-    let initResult: Awaited<ReturnType<typeof mcpRpc>>;
-    try {
-        initResult = await mcpRpc(baseUrl, token, 'initialize', {}, null, {
-            stream: true,
-            federationToken,
-        });
-    } catch (err: any) {
-        if (err.status === 401) {
-            process.stderr.write(' token expired, re-authenticating...\n');
-            token = await login(baseUrl);
-            process.stderr.write('Connecting...');
-            initResult = await mcpRpc(baseUrl, token, 'initialize', {}, null, {
-                stream: true,
+    if (!analysisOnly) {
+        const banner =
+            `\n--- AlertD CLI ---\n` +
+            `Server: ${baseUrl}\n` +
+            `Mode:   ${mode}\n` +
+            `Query:  "${query}"\n`;
+        console.log(dim(banner, process.stdout.isTTY));
+    }
+
+    // Stream the react-loop. analysis:chunk text is the answer → stdout at
+    // normal brightness; everything else (progress, session info) → stderr,
+    // dimmed so the final analysis stands out. In --analysis-only mode the
+    // stderr channel stays silent.
+    let analysisStarted = false;
+    // The server echoes { chatId, atomId, slug, sessionDir } here; chatId +
+    // atomId are what the web UI links to (/chat/<chatId>#<atomId>).
+    let sessionStarted: Record<string, any> | undefined;
+    const callbacks: RunCallbacks = {
+        onSessionStarted(data) {
+            sessionStarted = data;
+        },
+        onStatus(status) {
+            if (analysisOnly || !status.text) return;
+            const timing =
+                status.durationMs !== undefined
+                    ? ` (${formatDuration(status.durationMs)})`
+                    : '';
+            progress(status.text + timing + '\n');
+        },
+        onAnalysisChunk(text) {
+            if (!analysisStarted) {
+                analysisStarted = true;
+                if (!analysisOnly) progress('\n--- Analysis ---\n');
+            }
+            process.stdout.write(text);
+        },
+    };
+
+    // Resolve the session this query threads into. The chat id is persisted in
+    // .env.local so consecutive runs continue the same conversation; --new
+    // (or --clear) forces a fresh chat. A reused id with no saved value mints a
+    // real server chat (createChatSession) — a made-up id is rejected (403).
+    let forceNew = !!(flags.new || flags.clear);
+
+    async function resolveSession(reuse: boolean): Promise<{ id: string; created: boolean }> {
+        if (reuse && process.env.ALERTD_SESSION_ID) {
+            return { id: process.env.ALERTD_SESSION_ID, created: false };
+        }
+        const id = await createChatSession(baseUrl, token);
+        setEnvLocal('ALERTD_SESSION_ID', id);
+        process.env.ALERTD_SESSION_ID = id;
+        return { id, created: true };
+    }
+
+    // Connect + run. Recover from two failures:
+    //   401 → token is stale: re-login once and retry (keeps the session).
+    //   403 → the saved chat is gone / not ours: drop it, mint a fresh chat,
+    //         and retry once.
+    let result: RunResult | undefined;
+    for (let attempt = 0; attempt < 3 && result === undefined; attempt++) {
+        try {
+            const { id: chatId, created } = await resolveSession(!forceNew);
+            forceNew = false; // a re-auth retry should reuse the id we settled on
+            if (!analysisOnly) {
+                progress(
+                    `${created ? 'Started' : 'Continuing'} session ${chatId}\nConnecting...\n`,
+                );
+            }
+            result = await runReactLoop(baseUrl, token, query, {
                 federationToken,
+                chatId,
+                ...callbacks,
             });
-        } else {
+        } catch (err: any) {
+            if (err.status === 401) {
+                if (!analysisOnly) progress('token expired, re-authenticating...\n');
+                token = await login(baseUrl);
+                continue;
+            }
+            if (err.status === 403) {
+                if (!analysisOnly) progress('Saved session unavailable — starting a fresh one.\n');
+                removeEnvLocal('ALERTD_SESSION_ID');
+                delete process.env.ALERTD_SESSION_ID;
+                forceNew = true;
+                continue;
+            }
             throw err;
         }
     }
 
-    if (initResult.error) {
-        console.error(`\nInitialize error: ${JSON.stringify(initResult.error)}`);
+    if (result === undefined) {
+        console.error('\nError: could not complete the request.');
         process.exit(1);
     }
 
-    const sessionId = initResult.sessionId;
-    if (!sessionId) {
-        console.error('\nError: server did not return a session ID');
-        process.exit(1);
-    }
-    process.stderr.write(` session ${sessionId.slice(0, 8)}...\n\n`);
+    if (analysisStarted) process.stdout.write('\n');
 
-    // Call the tool with streaming progress
-    const callResult = await mcpRpc(
-        baseUrl,
-        token,
-        'tools/call',
-        { name: toolName, arguments: { query } },
-        sessionId,
-        {
-            stream: true,
-            federationToken,
-            onProgress(params) {
-                if (params.message) {
-                    try {
-                        const status = JSON.parse(params.message);
-                        if (status.text) {
-                            const timing =
-                                status.durationMs !== undefined
-                                    ? ` (${formatDuration(status.durationMs)})`
-                                    : '';
-                            if (status.type === 'analysis:chunk') {
-                                process.stderr.write(status.text);
-                            } else {
-                                process.stderr.write(status.text + timing + '\n');
-                            }
-                        }
-                    } catch {
-                        process.stderr.write(String(params.message) + '\n');
-                    }
-                }
-            },
-        },
-    );
-
-    console.log();
-
-    if (callResult.error) {
-        console.error(`Error: ${JSON.stringify(callResult.error)}`);
+    if (result.errorMessage) {
+        console.error(`\nError: ${result.errorMessage}`);
         process.exit(1);
     }
 
-    const content = callResult.result?.content;
-    if (Array.isArray(content)) {
-        for (const item of content) {
-            if (item.type === 'text' && item.text) {
-                try {
-                    const parsed = JSON.parse(item.text);
-                    if (parsed.data) {
-                        console.log('--- Result ---');
-                        console.log(parsed.data);
-                    }
-                    if (parsed.sessionUrl) {
-                        console.log(`\nSession: ${parsed.sessionUrl}`);
-                    }
-                } catch {
-                    console.log(item.text);
-                }
-            }
+    // Link to the conversation in the web UI: /chat/<chatId>#<atomId>. Fall
+    // back to the server's replay path only if the session info is missing.
+    if (!analysisOnly) {
+        const linkChatId = sessionStarted?.chatId ?? process.env.ALERTD_SESSION_ID;
+        const atomId = sessionStarted?.atomId;
+        if (linkChatId) {
+            progress(
+                `\nView in AlertD: ${baseUrl}/chat/${linkChatId}${atomId ? `#${atomId}` : ''}\n`,
+            );
+        } else if (result.done?.replayPath) {
+            progress(`\nReplay: ${baseUrl}${result.done.replayPath}\n`);
         }
-    } else {
-        console.log(JSON.stringify(callResult.result, null, 2));
     }
 }
 
