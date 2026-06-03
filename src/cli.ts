@@ -9,7 +9,7 @@
  *   alertd --url https://mycompany.alertd.ai "list my EC2 instances"
  */
 import { createServer } from 'http';
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, createReadStream, createWriteStream, openSync } from 'fs';
 import { resolve, basename, dirname } from 'path';
 import { homedir } from 'os';
 import { createHash, randomBytes } from 'crypto';
@@ -162,10 +162,36 @@ function openBrowser(url: string): void {
 }
 
 function prompt(question: string): Promise<string> {
-    const rl = createInterface({ input: process.stdin, output: process.stdout });
+    // When stdin isn't a TTY (e.g. the binary was spawned from `curl ... | sh`,
+    // where stdin is the piped script) read straight from the controlling
+    // terminal so interactive prompts still work. Falls back to stdin/stdout.
+    let input: NodeJS.ReadableStream = process.stdin;
+    let output: NodeJS.WritableStream = process.stdout;
+    let closeTty: (() => void) | undefined;
+    if (!process.stdin.isTTY && process.platform !== 'win32') {
+        try {
+            // openSync throws synchronously (ENXIO) when there's no controlling
+            // terminal — unlike createReadStream, which fails via an async error
+            // event we couldn't catch. Probe with it, then wrap the fds.
+            const rfd = openSync('/dev/tty', 'r');
+            const wfd = openSync('/dev/tty', 'w');
+            const ttyIn = createReadStream('', { fd: rfd });
+            const ttyOut = createWriteStream('', { fd: wfd });
+            input = ttyIn;
+            output = ttyOut;
+            closeTty = () => {
+                ttyIn.destroy();
+                ttyOut.destroy();
+            };
+        } catch {
+            // No controlling terminal — stick with stdin/stdout.
+        }
+    }
+    const rl = createInterface({ input, output });
     return new Promise((resolve) => {
         rl.question(question, (answer) => {
             rl.close();
+            closeTty?.();
             resolve(answer.trim());
         });
     });
