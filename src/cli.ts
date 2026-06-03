@@ -3,62 +3,97 @@
  * command line. Streams the loop's progress and analysis over SSE.
  *
  * Usage:
- *   bun run mcp login                        # authenticate and save token
- *   bun run mcp "what is in my aws"
- *   bun run mcp --url http://localhost:1776 "list my EC2 instances"
+ *   alertd setup                             # configure your AlertD domain
+ *   alertd login                             # authenticate and save token
+ *   alertd "what is in my aws"
+ *   alertd --url https://mycompany.alertd.ai "list my EC2 instances"
  */
 import { createServer } from 'http';
-import { readFileSync, writeFileSync, existsSync } from 'fs';
-import { resolve, basename } from 'path';
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
+import { resolve, basename, dirname } from 'path';
+import { homedir } from 'os';
 import { createHash, randomBytes } from 'crypto';
-import { exec, spawnSync } from 'child_process';
+import { exec } from 'child_process';
 import { createInterface } from 'readline';
-import { connect } from 'net';
 
 const ROOT = process.cwd();
-const ENV_LOCAL = resolve(ROOT, '.env.local');
+
+/**
+ * Global config file shared by the CLI across every working directory:
+ *   $ALERTD_CONFIG_DIR/config.env   (explicit override), else
+ *   $XDG_CONFIG_HOME/alertd/config.env, else
+ *   ~/.config/alertd/config.env
+ * Holds MCP_SERVER_URL, MCP_TOKEN, ALERTD_SESSION_ID. The CLI used to keep
+ * these in a per-directory .env.local; a project .env/.env.local still
+ * overrides the global config so local dev setups keep working.
+ */
+const CONFIG_DIR =
+    process.env.ALERTD_CONFIG_DIR ??
+    resolve(process.env.XDG_CONFIG_HOME ?? resolve(homedir(), '.config'), 'alertd');
+const CONFIG_FILE = resolve(CONFIG_DIR, 'config.env');
+const LOCAL_CONFIG_FILE = resolve(ROOT, '.env.local');
+
+/**
+ * Where setEnvLocal/removeEnvLocal write. Defaults to the global config file;
+ * the --local flag (see main) points it at the project ./.env.local instead.
+ */
+let configWriteFile = CONFIG_FILE;
 
 // --- env helpers -----------------------------------------------------------
 
-/** Read .env and .env.local without triggering SOPS or DB connections. */
-function loadLocalEnv(): void {
-    for (const file of ['.env', '.env.local']) {
-        try {
-            const content = readFileSync(resolve(ROOT, file), 'utf-8');
-            for (const line of content.split('\n')) {
-                const trimmed = line.trim();
-                if (!trimmed || trimmed.startsWith('#')) continue;
-                const eq = trimmed.indexOf('=');
-                if (eq === -1) continue;
-                const key = trimmed.slice(0, eq).trim();
-                const val = trimmed
-                    .slice(eq + 1)
-                    .trim()
-                    .replace(/^["']|["']$/g, '');
-                if (!(key in process.env)) process.env[key] = val;
-            }
-        } catch {
-            // file not found — ok
-        }
+/** Parse a key=value env file into process.env without clobbering set keys. */
+function loadEnvFile(path: string): void {
+    let content: string;
+    try {
+        content = readFileSync(path, 'utf-8');
+    } catch {
+        return; // file not found — ok
+    }
+    for (const line of content.split('\n')) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        const eq = trimmed.indexOf('=');
+        if (eq === -1) continue;
+        const key = trimmed.slice(0, eq).trim();
+        const val = trimmed
+            .slice(eq + 1)
+            .trim()
+            .replace(/^["']|["']$/g, '');
+        if (!(key in process.env)) process.env[key] = val;
     }
 }
 
-/** Remove a key from .env.local. No-op if the key isn't present. */
+/**
+ * Load config with precedence (first writer of a key sticks; real shell env
+ * vars are already in process.env so they always win):
+ *   shell env  >  ./.env.local  >  ./.env  >  global config
+ * i.e. a project .env/.env.local overrides the global config for local dev.
+ */
+function loadLocalEnv(): void {
+    loadEnvFile(resolve(ROOT, '.env.local'));
+    loadEnvFile(resolve(ROOT, '.env'));
+    loadEnvFile(CONFIG_FILE);
+}
+
+/** Remove a key from the active config file. No-op if not present. */
 function removeEnvLocal(key: string): void {
-    if (!existsSync(ENV_LOCAL)) return;
-    const lines = readFileSync(ENV_LOCAL, 'utf-8').split('\n');
+    if (!existsSync(configWriteFile)) return;
+    const lines = readFileSync(configWriteFile, 'utf-8').split('\n');
     const filtered = lines.filter((l) => !l.trimStart().startsWith(`${key}=`));
-    writeFileSync(ENV_LOCAL, filtered.join('\n'));
+    writeFileSync(configWriteFile, filtered.join('\n'));
 }
 
 /**
- * Set or update a key in .env.local.
- * Creates the file if it doesn't exist; updates the line if the key is present.
+ * Set or update a key in the active config file (global by default, or
+ * ./.env.local with --local), creating the directory and file if needed and
+ * updating the line in place when the key already exists.
  */
 function setEnvLocal(key: string, value: string): void {
     let content = '';
-    if (existsSync(ENV_LOCAL)) {
-        content = readFileSync(ENV_LOCAL, 'utf-8');
+    if (existsSync(configWriteFile)) {
+        content = readFileSync(configWriteFile, 'utf-8');
+    } else {
+        mkdirSync(dirname(configWriteFile), { recursive: true });
     }
 
     const lines = content.split('\n');
@@ -71,151 +106,7 @@ function setEnvLocal(key: string, value: string): void {
         lines.push(`${key}=${value}`);
     }
 
-    writeFileSync(ENV_LOCAL, lines.join('\n'));
-}
-
-// --- Local Docker container management -------------------------------------
-
-const CONTAINER_NAME = 'alertd-mcp';
-const IMAGE_NAME = 'alertd-mcp:dev';
-const LOCAL_PORT = 1776;
-const PGDATA_VOLUME = 'alertd-mcp-pgdata';
-
-function dockerRun(args: string[]): { code: number; stdout: string; stderr: string } {
-    const r = spawnSync('docker', args, { encoding: 'utf-8' });
-    return {
-        code: r.status ?? -1,
-        stdout: (r.stdout ?? '').trim(),
-        stderr: (r.stderr ?? '').trim(),
-    };
-}
-
-/** TCP probe localhost:port; resolve when connectable, reject after timeout. */
-function waitForPort(port: number, timeoutMs = 30_000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    return new Promise((resolveFn, rejectFn) => {
-        const attempt = (): void => {
-            const sock = connect(port, '127.0.0.1');
-            sock.once('connect', () => {
-                sock.destroy();
-                resolveFn();
-            });
-            sock.once('error', () => {
-                sock.destroy();
-                if (Date.now() > deadline) {
-                    rejectFn(new Error(`Container did not open port ${port} within ${timeoutMs}ms`));
-                    return;
-                }
-                setTimeout(attempt, 1000);
-            });
-        };
-        attempt();
-    });
-}
-
-function checkDockerAvailable(): void {
-    const docker = spawnSync('docker', ['version'], { encoding: 'utf-8' });
-    if (docker.status !== 0) {
-        throw new Error(
-            'docker is not available. Install Docker Desktop and ensure it is running.',
-        );
-    }
-}
-
-/**
- * Create the alertd-mcp container with admin credentials baked into env.
- * Called from setup() on first run — the admin info is consumed by the
- * server-side onboarding flow to create the admin user, then lives in
- * the container's database. No need to persist it on the host.
- */
-function createContainer(admin: { email: string; name?: string; password: string }): void {
-    checkDockerAvailable();
-    const args = [
-        'run', '-d',
-        '--name', CONTAINER_NAME,
-        '--restart', 'unless-stopped',
-        '-p', `${LOCAL_PORT}:${LOCAL_PORT}`,
-        '-v', `${PGDATA_VOLUME}:/var/lib/postgresql/data`,
-        '-e', `ADMIN_USER_EMAIL=${admin.email}`,
-        '-e', `ADMIN_USER_PASSWORD=${admin.password}`,
-    ];
-    if (admin.name) args.push('-e', `ADMIN_USER_NAME=${admin.name}`);
-    args.push(IMAGE_NAME);
-
-    process.stderr.write(`Creating container ${CONTAINER_NAME} from ${IMAGE_NAME}...\n`);
-    const run = dockerRun(args);
-    if (run.code !== 0) {
-        const hint = run.stderr.includes('Unable to find image')
-            ? `\nBuild it first: cd /Users/adrian/projects/alertd-core && docker build -f docker/mcp/Dockerfile -t ${IMAGE_NAME} .`
-            : '';
-        throw new Error(`docker run failed: ${run.stderr}${hint}`);
-    }
-}
-
-/**
- * Ensure the alertd-mcp container is running. Only handles two cases:
- *   - Running: noop (just probe the port).
- *   - Stopped: docker start.
- * If the container doesn't exist, fail loudly — creating it requires admin
- * credentials, which only setup() collects.
- */
-async function ensureDockerContainer(): Promise<void> {
-    checkDockerAvailable();
-    const inspect = dockerRun(['inspect', '-f', '{{.State.Running}}', CONTAINER_NAME]);
-
-    if (inspect.code === 0 && inspect.stdout === 'true') {
-        await waitForPort(LOCAL_PORT);
-        return;
-    }
-
-    if (inspect.code === 0 && inspect.stdout === 'false') {
-        process.stderr.write(`Starting container ${CONTAINER_NAME}...\n`);
-        const start = dockerRun(['start', CONTAINER_NAME]);
-        if (start.code !== 0) throw new Error(`docker start failed: ${start.stderr}`);
-    } else {
-        throw new Error(
-            `Container ${CONTAINER_NAME} does not exist. Run \`bun run mcp setup\` to create it.`,
-        );
-    }
-
-    process.stderr.write(`Waiting for ${CONTAINER_NAME} on :${LOCAL_PORT}...\n`);
-    await waitForPort(LOCAL_PORT);
-}
-
-/**
- * Fetch a fresh AWS federation token. Returns the raw JSON blob from
- * `aws sts get-federation-token`, suitable for forwarding as an HTTP header.
- */
-function getFederationToken(): string {
-    const r = spawnSync(
-        'aws',
-        ['sts', 'get-federation-token', '--name', 'alertd-mcp-local', '--duration-seconds', '3600', '--output', 'json'],
-        { encoding: 'utf-8' },
-    );
-    if (r.status !== 0) {
-        throw new Error(`aws sts get-federation-token failed: ${(r.stderr ?? '').trim()}`);
-    }
-    const blob = (r.stdout ?? '').trim();
-    let parsed: any;
-    try {
-        parsed = JSON.parse(blob);
-    } catch {
-        throw new Error('aws sts get-federation-token did not return JSON');
-    }
-    if (!parsed?.Credentials?.AccessKeyId) {
-        throw new Error('aws sts get-federation-token returned no Credentials');
-    }
-    return blob;
-}
-
-function isLocalUrl(url: string | undefined): boolean {
-    if (!url) return true;
-    try {
-        const host = new URL(url).hostname;
-        return host === 'localhost' || host === '127.0.0.1';
-    } catch {
-        return false;
-    }
+    writeFileSync(configWriteFile, lines.join('\n'));
 }
 
 // --- OAuth PKCE helpers ----------------------------------------------------
@@ -284,16 +175,17 @@ function prompt(question: string): Promise<string> {
 
 /**
  * Run the OAuth PKCE login flow.
- * If serverUrl is not provided, prompts the user for it and saves it to .env.local.
+ * If serverUrl is not provided, prompts for the domain and saves it to config.
  * Always fetches a fresh token (clears any existing MCP_TOKEN first).
  */
 async function login(serverUrl: string | undefined): Promise<string> {
     if (!serverUrl) {
         const saved = process.env.MCP_SERVER_URL;
         const input = await prompt(
-            `AlertD server URL${saved ? ` [${saved}]` : ' (e.g. https://alertd.yourorg.com)'}: `,
+            `AlertD domain${saved ? ` [${saved}]` : ' (e.g. mycompany.alertd.ai)'}: `,
         );
-        serverUrl = input || saved || 'http://localhost:1776';
+        serverUrl = input ? normalizeServerUrl(input) : saved;
+        if (!serverUrl) throw new Error('A domain is required.');
         setEnvLocal('MCP_SERVER_URL', serverUrl);
         process.env.MCP_SERVER_URL = serverUrl;
     }
@@ -423,14 +315,13 @@ async function runReactLoop(
     baseUrl: string,
     token: string,
     query: string,
-    opts: { federationToken?: string; chatId?: string } & RunCallbacks = {},
+    opts: { chatId?: string } & RunCallbacks = {},
 ): Promise<RunResult> {
     const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
         Cookie: `token=${token}`,
     };
-    if (opts.federationToken) headers['X-AlertD-Federation-Token'] = opts.federationToken;
 
     const body: Record<string, unknown> = { query };
     if (opts.chatId) body.chatId = opts.chatId;
@@ -521,56 +412,31 @@ function progress(text: string): void {
 // --- first-run setup --------------------------------------------------------
 
 /**
- * Interactive first-run setup. For local mode, immediately starts the
- * container with admin credentials passed as `-e` env vars — the server's
- * onboarding flow consumes them once to create the admin user, then the
- * info lives in the container's database. Nothing about the admin user is
- * persisted on the host.
+ * Normalize a user-entered domain or URL into a base URL. Adds https:// when
+ * no scheme is given and strips any trailing slash.
  */
-async function setup(): Promise<void> {
-    const modeInput = (
-        await prompt('Run mode — [l]ocal docker or [r]emote server? [l]: ')
-    ).toLowerCase();
-    const mode = modeInput.startsWith('r') ? 'remote' : 'local';
-    setEnvLocal('MCP_MODE', mode);
-    process.env.MCP_MODE = mode;
+function normalizeServerUrl(input: string): string {
+    const trimmed = input.trim().replace(/\/+$/, '');
+    return /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+}
 
-    if (mode === 'remote') {
-        const url = await prompt('AlertD server URL (e.g. https://mycompany.alertd.ai): ');
-        if (url) {
-            setEnvLocal('MCP_SERVER_URL', url);
-            process.env.MCP_SERVER_URL = url;
-        }
-        console.log('Remote mode configured. Saved to .env.local.');
-        return;
-    }
+/**
+ * Interactive setup. Asks for the AlertD domain and saves it to the global
+ * config as MCP_SERVER_URL. Returns the resolved base URL.
+ */
+async function setup(): Promise<string> {
+    console.log('Configure your AlertD server.\n');
+    const saved = process.env.MCP_SERVER_URL;
+    const input = await prompt(
+        `AlertD domain${saved ? ` [${saved}]` : ' (e.g. mycompany.alertd.ai)'}: `,
+    );
+    const url = input ? normalizeServerUrl(input) : saved;
+    if (!url) throw new Error('A domain is required.');
 
-    setEnvLocal('MCP_SERVER_URL', `http://localhost:${LOCAL_PORT}`);
-    process.env.MCP_SERVER_URL = `http://localhost:${LOCAL_PORT}`;
-
-    // Refuse to overwrite an existing container — the user must remove it first.
-    checkDockerAvailable();
-    const inspect = dockerRun(['inspect', '-f', '{{.State.Running}}', CONTAINER_NAME]);
-    if (inspect.code === 0) {
-        throw new Error(
-            `Container ${CONTAINER_NAME} already exists. Remove it first: docker rm -f ${CONTAINER_NAME} && docker volume rm ${PGDATA_VOLUME}`,
-        );
-    }
-
-    console.log('\nLocal mode — the alertd container needs an initial admin user.');
-    const email = await prompt('Admin email: ');
-    if (!email.includes('@')) throw new Error('Invalid email.');
-    const name = await prompt(`Admin display name [${email.split('@')[0]}]: `);
-    const password = await prompt('Admin password: ');
-    if (!password) throw new Error('Password is required.');
-
-    createContainer({ email, name: name || undefined, password });
-
-    process.stderr.write(`Waiting for ${CONTAINER_NAME} on :${LOCAL_PORT}...\n`);
-    await waitForPort(LOCAL_PORT);
-
-    console.log(`\nLocal mode configured. Container ${CONTAINER_NAME} is running on :${LOCAL_PORT}.`);
-    console.log(`Admin user ${email} will be created by the server's onboarding flow.`);
+    setEnvLocal('MCP_SERVER_URL', url);
+    process.env.MCP_SERVER_URL = url;
+    console.log(`\nSaved ${url} to ${configWriteFile}`);
+    return url;
 }
 
 // --- main ------------------------------------------------------------------
@@ -584,7 +450,7 @@ async function main(): Promise<void> {
     const flags: Record<string, string> = {};
     const positional: string[] = [];
 
-    const booleanFlags = new Set(['help', 'h', 'new', 'clear', 'analysis-only', 'a']);
+    const booleanFlags = new Set(['help', 'h', 'new', 'clear', 'analysis-only', 'a', 'local']);
 
     for (let i = 0; i < args.length; i++) {
         if (args[i].startsWith('--')) {
@@ -608,6 +474,9 @@ async function main(): Promise<void> {
     const command = positional[0];
     let baseUrl = flags.url ?? process.env.MCP_SERVER_URL ?? undefined;
 
+    // --local writes config to ./.env.local instead of the global file.
+    if (flags.local) configWriteFile = LOCAL_CONFIG_FILE;
+
     if (command === 'setup') {
         await setup();
         return;
@@ -621,7 +490,7 @@ async function main(): Promise<void> {
     if (command === 'logout') {
         removeEnvLocal('MCP_TOKEN');
         delete process.env.MCP_TOKEN;
-        console.log('Logged out (MCP_TOKEN removed from .env.local).');
+        console.log('Logged out (MCP_TOKEN removed from config).');
         return;
     }
 
@@ -636,56 +505,45 @@ async function main(): Promise<void> {
        ${prog} login
 
 Commands:
-  setup                  Interactive first-run setup (local docker vs remote, admin user)
-  login                  Authenticate via browser and save token to .env.local
-  logout                 Remove saved token from .env.local
+  setup                  Configure your AlertD domain (saved to global config)
+  login                  Authenticate via browser and save the token
+  logout                 Remove the saved token
 
 Options:
-  --url <url>            AlertD server base URL
+  --url <url>            AlertD server base URL (overrides saved config)
   --token <token>        Auth token (overrides MCP_TOKEN env var)
   --new, --clear         Start a fresh session instead of continuing the last one
   --analysis-only, -a    Print only the analysis (suppress progress/banner)
+  --local                Write config to ./.env.local instead of the global file
   --help                 Show this help
 
-Queries continue the previous session by default (the session id is saved
-in .env.local). Pass --new (or --clear) to start a fresh conversation.`);
+Config is stored globally at ${CONFIG_FILE}
+(a project .env/.env.local overrides it; --local writes there instead).
+Queries continue the previous session by default; pass --new (or --clear)
+to start a fresh conversation.`);
         return;
     }
 
-    // Auto-trigger first-run setup when nothing is configured yet.
-    if (!process.env.MCP_MODE && !process.env.MCP_SERVER_URL) {
-        console.log('No MCP configuration found — running first-time setup.\n');
-        await setup();
-        baseUrl = process.env.MCP_SERVER_URL;
+    // Auto-run setup when there's no server configured yet.
+    if (!baseUrl) {
+        console.log('No AlertD configuration found — running setup.\n');
+        baseUrl = await setup();
     }
 
     const query = positional.join(' ') || undefined;
     let token: string | undefined = flags.token ?? process.env.MCP_TOKEN;
 
-    // No token — run login flow now (which also prompts for server URL if needed)
+    // No token — run the login flow now.
     if (!token) {
         token = await login(baseUrl);
-        // login() may have set MCP_SERVER_URL, re-read it
-        baseUrl = process.env.MCP_SERVER_URL ?? 'http://localhost:1776';
+        // login() may have updated MCP_SERVER_URL — re-read it.
+        baseUrl = process.env.MCP_SERVER_URL ?? baseUrl;
     }
-
-    baseUrl ??= 'http://localhost:1776';
 
     if (!query) {
         console.error('Error: no query provided');
-        console.error('Usage: bun run mcp "what is in my aws"');
+        console.error('Usage: alertd "what is in my aws"');
         process.exit(1);
-    }
-
-    // Local mode (MCP_MODE=local, or default when baseUrl points at localhost):
-    // ensure the standalone container is running and fetch a fresh federation
-    // token to forward so the server can reach the user's AWS account.
-    const mode = process.env.MCP_MODE ?? (isLocalUrl(baseUrl) ? 'local' : 'remote');
-    let federationToken: string | undefined;
-    if (mode === 'local') {
-        await ensureDockerContainer();
-        progress('Fetching AWS federation token...\n');
-        federationToken = getFederationToken();
     }
 
     // --analysis-only (alias -a): emit just the streamed analysis on stdout,
@@ -697,7 +555,6 @@ in .env.local). Pass --new (or --clear) to start a fresh conversation.`);
         const banner =
             `\n--- AlertD CLI ---\n` +
             `Server: ${baseUrl}\n` +
-            `Mode:   ${mode}\n` +
             `Query:  "${query}"\n`;
         console.log(dim(banner, process.stdout.isTTY));
     }
@@ -762,7 +619,6 @@ in .env.local). Pass --new (or --clear) to start a fresh conversation.`);
                 );
             }
             result = await runReactLoop(baseUrl, token, query, {
-                federationToken,
                 chatId,
                 ...callbacks,
             });
