@@ -1,54 +1,36 @@
+# AlertD for Claude Code
+
+Ask Claude Code questions about your AWS environment. The answers come from your own AlertD install, which maps your AWS resources and how they connect.
+
+Try asking:
+
+- Which S3 buckets are publicly accessible?
+- What's the blast radius if I delete security group sg-0abc123?
+- Show me the RDS databases and what can reach them
+
+You need AlertD running in your AWS account. You can start a free 30-day trial at [alertd.ai](https://www.alertd.ai).
+
 ## Install
 
-### Option 1: Quick Install
+In Claude Code, run:
 
-```bash
-curl -H 'Cache-Control: no-cache' https://raw.githubusercontent.com/alert-d/alertd-claude/main/install.sh | sh
 ```
-
-### Option 2: Manual Install
-
-```bash
-claude
-
-/plugin marketplace add alert-d/alertd-claude
-
-/plugin install alertd
-```
-
-### Setup
-
-Then open Claude Code and configure your domain:
-
-```bash
+/plugin install alertd --marketplace alert-d/alertd-claude
 /alertd:setup
 ```
 
+Setup asks for your AlertD address. Restart Claude Code, run `/mcp`, choose `alertd`, and sign in through your browser.
 
-## Download our CLI
+## What this plugin does
 
-Download and install the CLI in one line. This detects your OS/architecture,
-downloads the matching binary from the latest GitHub release, installs it as
-`alertd`, and removes the macOS quarantine attribute automatically:
+- **Writes one file.** Setup adds an `alertd` entry to `.mcp.json` in your project, with the address you enter.
+- **Connects to your AlertD install.** Your questions go to the address you entered, using your own AlertD sign-in.
+- **Sends answers to your AI model.** Claude Code passes AlertD's answers to the model you use, like any other tool result.
 
-```bash
-curl -fsSL -H 'Cache-Control: no-cache' https://raw.githubusercontent.com/alert-d/alertd-claude/main/install-cli.sh | sh
-```
+## Command-line tool (optional)
 
-The installer asks before installing, then authenticates via your browser and
-prints usage. After that:
+This repository also holds the source and installer for a separate `alertd` command-line tool. The plugin doesn't install or run it. See the [documentation](https://docs.alertd.ai/claude-code/installation).
 
-```bash
-alertd login          # authenticate (if you skipped it during install)
-alertd "what is in my aws"
-```
+## Help
 
-### Manual download
-
-If you'd rather grab the binary directly from the
-[releases page](https://github.com/alert-d/alertd-claude/releases/latest),
-on macOS you'll need to remove the quarantine attribute:
-
-```bash
-xattr -d com.apple.quarantine ./alertd-mcp-macos-arm64
-```
+Read the [documentation](https://docs.alertd.ai/claude-code/installation) or visit [alertd.ai](https://www.alertd.ai).

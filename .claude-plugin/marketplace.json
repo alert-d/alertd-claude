@@ -7,8 +7,8 @@
     {
       "name": "alertd",
       "source": "./",
-      "description": "AlertD MCP integration for Claude Code",
-      "version": "1.0.1"
+      "description": "Ask Claude Code about your AWS environment through your own AlertD install",
+      "version": "1.0.2"
     }
   ]
 }
