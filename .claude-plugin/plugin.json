@@ -1,6 +1,10 @@
 {
   "name": "alertd",
-  "version": "1.0.1",
-  "description": "AlertD MCP integration for Claude Code",
+  "displayName": "AlertD for AWS",
+  "version": "1.0.2",
+  "description": "Ask Claude Code about your AWS environment through your own AlertD install",
+  "author": { "name": "AlertD", "url": "https://www.alertd.ai" },
+  "homepage": "https://docs.alertd.ai/claude-code/installation",
+  "repository": "https://github.com/alert-d/alertd-claude",
   "skills": "./skills"
 }
